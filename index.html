@@ -81,6 +81,7 @@
   .tag.out{background:var(--bad-wash);color:var(--bad);}
   .tag.transfer{background:#E8EEF4;color:#2F5677;}
   .tag.adjust{background:var(--warn-wash);color:var(--warn);}
+  .tag.ret{background:#E8EEF4;color:#2F5677;border:1px solid #C9D6E3;}
   .tag.rev{background:#EDECE8;color:var(--ink-soft);border:1px dashed var(--ink-grey);}
   .tag.void{background:none;color:var(--ink-grey);border:1px solid var(--hairline);}
   tr.void td.strike{text-decoration:line-through;color:var(--ink-grey);}
@@ -491,16 +492,22 @@ function moveWhText(m) {
 const moveQty = m => m.type === 'out' ? -m.qty : m.qty;  // signed effect on stock
 const moveValue = m => moveQty(m) * (m.unitCost || 0);
 const moveDetailsHtml = m => [esc(m.supplierName), m.ref ? `אסמכתא <bdi>${esc(m.ref)}</bdi>` : '', esc(m.note)].filter(Boolean).join(' · ');
+const typeLabel = m => m.isReturn ? 'החזרה' : TYPE_LABEL[m.type];
+const returnLeft = m => r6(m.qty - (m.returned || 0));
+const canReturn = m => m.type === 'out' && !m.cancelled && !m.reversalOf && !m.returnOf && m.qty > 0 && returnLeft(m) > 1e-9;
 function moveTag(m) {
-  if (m.reversalOf) return `<span class="tag rev">ביטול ${TYPE_LABEL[m.type]}</span>`;
-  return `<span class="tag ${m.type}">${TYPE_LABEL[m.type]}</span>` + (m.cancelled ? ' <span class="tag void">בוטלה</span>' : '');
+  if (m.reversalOf) return `<span class="tag rev">ביטול ${typeLabel(m)}</span>`;
+  return `<span class="tag ${m.isReturn ? 'ret' : m.type}">${typeLabel(m)}</span>` + (m.cancelled ? ' <span class="tag void">בוטלה</span>' : '');
 }
 // card=true → item card layout (no item column, adds avg-after column)
 function moveRow(m, card) {
   const q = moveQty(m);
-  const qtyTxt = (q > 0 && (m.type === 'adjust' || m.reversalOf) ? '+' : '') + fmtN(q) +
-    (m.type === 'adjust' ? `<div class="sub">${fmtN(m.before)} → ${fmtN(m.counted)}</div>` : '');
-  const action = !m.cancelled && !m.reversalOf ? `<button class="btn link danger" data-cancel="${m.id}">ביטול</button>` : '';
+  const qtyTxt = (q > 0 && (m.type === 'adjust' || m.reversalOf || m.returnOf) ? '+' : '') + fmtN(q) +
+    (m.type === 'adjust' ? `<div class="sub">${fmtN(m.before)} → ${fmtN(m.counted)}</div>` : '') +
+    (m.returned > 1e-9 && !m.cancelled ? `<div class="sub">הוחזרו ${fmtN(m.returned)} · נטו ${fmtN(returnLeft(m))}</div>` : '');
+  const action = !m.cancelled && !m.reversalOf ? '<div class="row-actions">' +
+    (canReturn(m) ? `<button class="btn link" data-return="${m.id}">החזרה</button>` : '') +
+    `<button class="btn link danger" data-cancel="${m.id}">ביטול</button></div>` : '';
   return `<tr class="${m.cancelled ? 'void' : ''}"><td class="strike">${dmy(m.date)}</td><td>${moveTag(m)}</td>
     ${card ? '' : `<td class="wrap strike"><button type="button" class="lnk" data-card="${m.itemId}">${esc(m.itemName)}</button></td>`}
     <td class="strike">${moveWhText(m)}</td><td class="num strike">${qtyTxt}</td>
@@ -569,6 +576,7 @@ document.addEventListener('click', e => {
   if (d.card) openCard(d.card);
   else if (d.doc) openDoc(d.doc, d.item);
   else if (d.cancel) cancelMove(d.cancel);
+  else if (d.return) returnMove(d.return);
   else if (d.editItem) editItem(d.editItem);
   else if (d.delItem) delItem(d.delItem);
   else if (d.editWh) editWh(d.editWh);
@@ -712,10 +720,30 @@ async function commit(lines, hdr, docId = lines.length > 1 ? col('movements').do
     const keys = new Set();
     for (const l of lines) { keys.add(stockId(l.itemId, l.whId)); if (l.toId) keys.add(stockId(l.itemId, l.toId)); }
     for (const k of keys) { const s = await t.get(col('stock').doc(k)); st[k] = s.exists ? s.data().qty || 0 : 0; }
+    const returned = {};  // issue id → new returned total (written back to the issue)
+    const getIssue = async id => {
+      if (!(id in returned)) {
+        const s = await t.get(col('movements').doc(id));
+        if (!s.exists) throw new Error('תנועת ההוצאה המקורית לא נמצאה');
+        returned[id] = {m: s.data(), qty: s.data().returned || 0};
+      }
+      return returned[id];
+    };
     for (const l of lines) if (l.reverseOf) {
       const s = await t.get(col('movements').doc(l.reverseOf));
       if (!s.exists) throw new Error('התנועה המקורית לא נמצאה');
-      if (s.data().cancelled) throw new Error('התנועה כבר בוטלה');
+      const o = s.data();
+      if (o.cancelled) throw new Error('התנועה כבר בוטלה');
+      if (o.returned > 1e-9) throw new Error(`מההוצאה הזו הוחזרו ${fmtN(o.returned)} — יש לבטל קודם את ההחזרות`);
+      if (o.returnOf) { const r = await getIssue(o.returnOf); r.qty = r6(r.qty + o.qty); }  // cancelling a return (o.qty < 0)
+    }
+    for (const l of lines) if (l.returnOf) {
+      const r = await getIssue(l.returnOf);
+      if (r.m.type !== 'out' || r.m.reversalOf || r.m.returnOf || r.m.qty <= 0) throw new Error('אפשר להחזיר רק מתנועת הוצאה');
+      if (r.m.cancelled) throw new Error('ההוצאה בוטלה — אין מה להחזיר');
+      const left = r6(r.m.qty - r.qty);
+      if (-l.qty > left + 1e-9) throw new Error(`אפשר להחזיר עד ${fmtN(left)} ${its[l.itemId].unit || ''}`);
+      r.qty = r6(r.qty - l.qty);
     }
     const writes = [];
     for (const l of lines) {
@@ -757,6 +785,8 @@ async function commit(lines, hdr, docId = lines.length > 1 ? col('movements').do
       }
       rec.avgAfter = r6(it.avgCost || 0);
       if (l.reverseOf) rec.reversalOf = l.reverseOf;
+      if (l.returnOf) rec.returnOf = l.returnOf;
+      if (l.returnOf || l.isReturn) rec.isReturn = true;
       writes.push([col('movements').doc(), rec, l.reverseOf]);
     }
     for (const [id, it] of Object.entries(its)) {
@@ -770,19 +800,21 @@ async function commit(lines, hdr, docId = lines.length > 1 ? col('movements').do
       t.set(ref, rec);
       if (orig) t.update(col('movements').doc(orig), {cancelled: true, cancelId: ref.id, cancelledAt: TS(), cancelledBy: userEmail});
     }
+    for (const [id, r] of Object.entries(returned)) t.update(col('movements').doc(id), {returned: Math.max(0, r.qty)});
   });
 }
 
 /* ---------- Cancel a movement ---------- */
 function cancelMove(id) {
   const m = moveCache[id]; if (!m) return;
-  openDlg('ביטול תנועה',
-    `<div class="hint"><b>${TYPE_LABEL[m.type]}</b> · ${esc(m.itemName)} · ${moveWhText(m)} · כמות ${fmtN(Math.abs(m.qty))} · ${dmy(m.date)}${m.ref ? ' · אסמכתא <bdi>' + esc(m.ref) + '</bdi>' : ''}</div>
+  if (m.returned > 1e-9) { toast(`מההוצאה הזו הוחזרו ${fmtN(m.returned)} — יש לבטל קודם את ההחזרות`); return; }
+  openDlg(m.isReturn ? 'ביטול החזרה' : 'ביטול תנועה',
+    `<div class="hint"><b>${typeLabel(m)}</b> · ${esc(m.itemName)} · ${moveWhText(m)} · כמות ${fmtN(Math.abs(m.qty))} · ${dmy(m.date)}${m.ref ? ' · אסמכתא <bdi>' + esc(m.ref) + '</bdi>' : ''}</div>
      <p class="sub" style="margin-top:0">תיווצר תנועה הפוכה שמחזירה את המלאי (והעלות הממוצעת) למצבם, והתנועה המקורית תסומן כמבוטלת. ההיסטוריה נשמרת.</p>
      <div class="grid2">${field('cxDate', 'תאריך הביטול', `<input id="cxDate" type="date" required value="${today()}">`)}
      ${field('cxReason', 'סיבה', `<input id="cxReason" placeholder="לדוגמה: הוזן בטעות">`)}</div>`,
     async () => {
-      const line = {type: m.type, itemId: m.itemId, whId: m.whId, toId: m.toId, reverseOf: id};
+      const line = {type: m.type, itemId: m.itemId, whId: m.whId, toId: m.toId, reverseOf: id, isReturn: !!m.isReturn};
       if (m.type === 'adjust') line.delta = -m.qty; else line.qty = -m.qty;
       if (m.type === 'in' || m.type === 'out') line.unitCost = m.unitCost;
       if (m.type === 'in' && m.avgBefore != null && m.avgAfter != null) line.restoreAvg = {expect: m.avgAfter, to: m.avgBefore};
@@ -791,6 +823,30 @@ function cancelMove(id) {
         ref: m.ref, supplierId: m.supplierId, supplierName: m.supplierName}, m.docId || m.id);
       toast('התנועה בוטלה');
     }, 'ביטול התנועה', {cancelLabel: 'חזרה'});
+}
+
+/* ---------- Return to stock (part of an issue came back unused) ----------
+   Recorded as a negative issue at the original issue's unit cost, linked to it,
+   so reports show net consumption and the issue keeps a running "returned" total. */
+function returnMove(id) {
+  const m = moveCache[id]; if (!m || !canReturn(m)) return;
+  const unit = (items[m.itemId] || {}).unit || '', left = returnLeft(m);
+  openDlg('החזרה למלאי',
+    `<div class="hint"><b>הוצאה</b> · ${esc(m.itemName)} · ${esc(m.whName)} · הוצאו ${fmtN(m.qty)} ${esc(unit)} · ${dmy(m.date)}${m.ref ? ' · אסמכתא <bdi>' + esc(m.ref) + '</bdi>' : ''}
+     ${m.returned > 1e-9 ? `<br>כבר הוחזרו ${fmtN(m.returned)} ${esc(unit)}` : ''}</div>
+     <p class="sub" style="margin-top:0">הכמות תחזור למחסן "${esc(m.whName)}" בעלות ההוצאה (${fmtM(m.unitCost)} ליחידה). בדוחות תופיע הצריכה נטו.</p>
+     <div class="grid2">${field('rtQty', `כמות שחזרה (עד ${fmtN(left)} ${esc(unit)})`, `<input id="rtQty" type="number" step="any" min="0" max="${left}" required>`)}
+     ${field('rtDate', 'תאריך ההחזרה', `<input id="rtDate" type="date" required value="${today()}">`)}</div>
+     ${field('rtNote', 'הערה', `<input id="rtNote" placeholder="לדוגמה: נשאר אחרי ריסוס">`)}`,
+    async () => {
+      const q = parseFloat($('rtQty').value);
+      if (!(q > 0)) throw new Error('יש להזין כמות חיובית');
+      if (q > left + 1e-9) throw new Error(`אפשר להחזיר עד ${fmtN(left)} ${unit}`);
+      if ($('rtDate').value < m.date) throw new Error('תאריך ההחזרה לפני תאריך ההוצאה');
+      await commit([{type: 'out', itemId: m.itemId, whId: m.whId, qty: -q, unitCost: m.unitCost, returnOf: id}],
+        {date: $('rtDate').value, note: 'החזרה' + (val('rtNote') ? ': ' + val('rtNote') : ''), ref: m.ref}, m.docId || null);
+      toast(`הוחזרו ${fmtN(q)} ${unit} למלאי`);
+    }, 'ביצוע החזרה');
 }
 
 /* ---------- Multi-line documents (receipt / issue / transfer / count) ---------- */
@@ -989,7 +1045,7 @@ function saveWb(sheets, name) {
   for (const [title, rows] of sheets) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length ? rows : [{'': 'אין נתונים'}]), title);
   XLSX.writeFile(wb, name + '.xlsx');
 }
-const moveExportRow = m => ({'תאריך': m.date, 'סוג': (m.reversalOf ? 'ביטול ' : '') + TYPE_LABEL[m.type], 'בוטלה': m.cancelled ? 'כן' : '',
+const moveExportRow = m => ({'תאריך': m.date, 'סוג': (m.reversalOf ? 'ביטול ' : '') + typeLabel(m), 'בוטלה': m.cancelled ? 'כן' : '',
   'פריט': m.itemName, 'מק"ט': m.sku || '', 'ממחסן': m.whName, 'למחסן': m.toName || '', 'כמות': moveQty(m),
   'עלות ליחידה': r6(m.unitCost || 0), 'שווי': money(moveValue(m)), 'ספק': m.supplierName || '', 'אסמכתא': m.ref || '',
   'הערה': m.note || '', 'בוצע ע"י': m.by || ''});
